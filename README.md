@@ -1,255 +1,160 @@
 # Perfume Sommelier RAG Chatbot
 
-A conversational AI assistant that recommends fragrances based on natural-language descriptions of desired scent, mood, or style. Built as a RAG pipeline with hybrid search, multi-LLM routing, and a fully automated data pipeline.
+Perfume Sommelier helps you discover fragrances in Thai or English. Describe a scent, mood, or occasion, and the assistant searches a fragrance catalog for matches and explains why they fit. You can also look up a perfume by name and ask about its notes or main accords.
 
-> **Live Demo**: [perfume-sommelier.vercel.app](https://perfume-sommelier.vercel.app/)
-
----
+[Open the web demo](https://perfume-sommelier.vercel.app/)
 
 ## Screenshot
 
-![Perfume Sommelier Chatbot UI](screenshot.png)
-
----
-
-## Architecture
-
-### Overview
-
-```mermaid
-graph LR
-    User --> Frontend
-    Frontend --> FastAPI
-
-    subgraph Protection
-        Firewall --> DemoCache
-    end
-
-    FastAPI --> Protection
-    DemoCache --> Agent
-
-    subgraph RAG Core
-        Agent --> Retriever
-        Retriever --> Qdrant
-        Agent --> LLM
-        LLM --> SQLiteCache
-        Agent --> DuckDuckGo
-    end
-
-    LLM --> LangSmith
-
-    subgraph Pipeline
-        Scraper --> GCS --> Ingest --> Qdrant
-    end
-```
-
-### Detailed Architecture
-
-```mermaid
-graph TD
-    User([User]) --> UI[Frontend UI\nThai / English]
-    UI <--> API[FastAPI\nCloud Run]
-
-    subgraph Guard["Protection"]
-        Firewall{"InputFirewall\ninjection · toxic · jailbreak\n500 char limit"}
-        DemoCache{Demo Cache\nPre-cached common queries}
-    end
-
-    API --> Firewall
-    Firewall -.->|blocked| UI
-    Firewall --> DemoCache
-    DemoCache -.->|cache hit| UI
-    DemoCache -->|miss| Agent
-
-    subgraph Core["RAG Agent"]
-        Agent[LangGraph ReAct Agent]
-        Retriever["Hybrid Retriever\nBM25 (w=0.6) + Qdrant (w=0.4)\nk=20 → top 5 after gender + accord filter"]
-        VectorDB[(Qdrant Cloud\n687+ perfumes)]
-        LLM(("Multi-LLM\nGemini · Groq · NVIDIA NIM"))
-        LLMCache[(SQLite LLM Cache)]
-
-        Agent --> Retriever
-        Retriever --> VectorDB
-        VectorDB --> Agent
-        Agent -->|web search fallback| DDG[DuckDuckGo]
-        Agent --> LLM
-        LLM --> LLMCache
-    end
-
-    LLM --> API
-    LLM -.->|traces| LangSmith[(LangSmith)]
-
-    subgraph Pipeline["Automated Data Pipeline"]
-        Scraper(["Data Scraper\nAuto-Scheduled"]) -->|"1. Upload CSV"| GCS[(GCS Bucket)]
-        Scraper -->|"2. POST /api/ingest\n(sync, 300s timeout)"| API
-        API -->|"3. Download CSV"| GCS
-        API -->|"4. Upsert embeddings"| VectorDB
-        API -->|"5. Upload BM25 index"| GCS
-        GCS -.->|"6. Reload every 3 days"| Retriever
-    end
-```
-
----
+![Perfume Sommelier chat interface](./screenshot.png)
 
 ## Features
 
-### AI
-- **Hybrid RAG** — BM25 (weight 0.6) + Qdrant dense vector (weight 0.4) via `EnsembleRetriever`. Retrieves top 20, then applies strict gender + accord-level payload filtering, returning the best 5 results to the LLM
-- **Multi-LLM Routing** — Select model from UI dropdown; each provider has a cross-provider failover chain
-- **Web Search Fallback** — Falls back to DuckDuckGo for real-time queries outside the local dataset (prices, release dates, etc.)
+| What you can do | Example prompt |
+| --- | --- |
+| Find a fragrance for a scent or occasion | Suggest a woody office fragrance with very little sweetness. |
+| Identify a perfume from scent clues | น้ำหอม Kerosene ที่มีกลิ่นกาแฟ คาราเมล และช็อกโกแลตคือขวดไหน |
+| Look up notes by perfume and brand | What are the top and base notes of Le Labo Another 13? |
 
-### Reliability
-- **Cross-provider Failover** — Gemini → Groq failover chain (Groq → Gemini for Groq-first selections) using LangChain `.with_fallbacks()` and `tenacity` retry
-- **SQLite LLM Cache** — `SQLiteCache` via LangChain caches identical LLM calls to save API quota
-- **Automatic BM25 Sync** — All Cloud Run instances pull the latest BM25 index from GCS every 3 days via `periodic_bm25_reload`. Index is also refreshed immediately after each `/api/ingest` call
+- **Thai and English chat.** Switch languages in the interface and refine your request in a follow-up message.
+- **Catalog-backed recommendations.** The assistant searches fragrance records and describes the main accords and why a recommendation fits. It can apply style preferences and exclude specified accords.
+- **Price follow-ups.** The assistant can search the web for current prices when you ask about a perfume it just recommended.
 
-### Security
-- **Input Firewall** — `InputFirewall` blocks prompt injection patterns (ignore instructions, DAN, jailbreak, bypass, etc.), toxic keywords, and enforces a 500-character message limit
-- **Rate Limiting** — `slowapi` caps usage at **4 requests / IP / day** for the public demo. An `x-ingest-token` header (configured via `INGEST_TOKEN`) authenticates internal webhooks for data ingestion and bypasses rate limits.
+## Architecture
 
-### Infrastructure
-- **Cloud Run** — Containerized FastAPI backend deployed via GitHub Actions CI/CD
-- **GCS** — Stores raw dataset CSV and BM25 pickle index (`langchain_docs.pkl`)
-- **Automated Data Pipeline** — End-to-end: data collection → GCS → Qdrant, triggered synchronously via webhook after each scraper run
+### System overview
 
-### User Experience
-- **Multi-language UI** — Thai / English toggle; all strings managed in `i18n.js`
-- **Stateless Conversation Memory** — Rolling chat history (last 5 turns) maintained on the client-side; server stays fully stateless and horizontally scalable
+```mermaid
+flowchart TD
+    User["User"] --> LandingPage["Vercel demo landing page"]
+    LandingPage -->|Opens chat| Chat
 
----
+    subgraph RAG["Cloud Run RAG service"]
+        Chat["Thai / English web chat"] <-->|Chat requests and replies| API["FastAPI"]
+        API <--> Agent["LangGraph agent and retriever"]
+        Indexing["Catalog indexing"]
+    end
+
+    Agent <-->|Generate replies| Gemini["Gemini on Vertex AI"]
+    BM25["BM25 document snapshot in Cloud Storage"] -->|Load documents for in-memory keyword search| Agent
+    Agent <-->|Vector search| Qdrant["Qdrant Cloud"]
+
+    Scheduler["Cloud Scheduler"] --> Collector["Cloud Run collection job"]
+    Source["External fragrance catalog"] -->|Fragrance records| Collector
+    Collector -->|Publish validated records| Master["Master catalog in Cloud Storage"]
+    Collector -->|Request index refresh| Indexing
+    Master -->|Current catalog| Indexing
+    Indexing -->|Publish search documents| BM25
+    Indexing -->|Update embeddings| Qdrant
+
+    Master -->|Versioned copy| Snapshot["Landing snapshot in Cloud Storage"]
+    Snapshot --> Eventarc["Eventarc"]
+    Eventarc --> Worker["Cloud Run Bronze worker"]
+    Worker --> Archive["Bronze archive in Cloud Storage"]
+```
+
+The Vercel landing page opens the chat served by the Cloud Run RAG service. That service also refreshes the two search indexes from the Master catalog. A separate Bronze worker preserves versioned source snapshots for traceability. The retriever loads the BM25 document snapshot from Cloud Storage and searches it in memory alongside Qdrant.
+
+The [Chat request flow](#chat-request-flow) follows one user message through the RAG service. The [Data Pipeline](#data-pipeline) follows one catalog update through indexing and archiving.
+
+### Chat request flow
+
+```mermaid
+sequenceDiagram
+    participant UI as Thai / English chat
+    participant API as FastAPI on Cloud Run
+    participant Agent as LangGraph agent
+    participant Search as BM25 and Qdrant
+    participant Model as Gemini on Vertex AI
+
+    UI->>API: Message, language, model choice, and chat history
+    API->>API: Apply rate limit and validate input
+    alt Cached demo prompt
+        API-->>UI: Return predefined reply
+    else Fragrance search or recommendation
+        API->>Agent: Process request with recent context
+        Agent->>Model: Decide how to handle the request
+        Model-->>Agent: Request catalog lookup
+        Agent->>Search: Search terms, scent clues, and filters
+        Search-->>Agent: Up to five matching fragrance records
+        Agent->>Model: Generate an answer using the records
+        Model-->>Agent: Reply in the selected language
+        Agent-->>API: Return reply
+        API-->>UI: Display reply
+    end
+```
+
+The browser stores chat history and sends it with each request. The agent uses the last five messages as context, which lets users refine a recommendation or ask about a perfume from the previous reply. For selected common prompts, the API can return a predefined demo response. Price follow-ups can use the agent's web search tool.
+
+### Hybrid retrieval
+
+1. **Build the search query.** The agent extracts the perfume name and brand for a named lookup, or translates scent preferences into search terms for a recommendation.
+2. **Retrieve and rank candidates.** BM25 matches words such as brand names and fragrance notes. Qdrant uses embeddings to search by meaning. The retriever combines the two rankings with weights of 0.6 for BM25 and 0.4 for vector search. If BM25 is unavailable, Qdrant serves the search on its own.
+3. **Apply filters and generate the reply.** Where requested, the retriever applies masculine or feminine style filters that include unisex results and excludes specified accords. It sends up to five records to the agent, which uses their fragrance details to answer the question or explain why a suggestion fits.
+
+**Gemini 2.5 Flash-Lite on Vertex AI** is the configured default. Groq and NVIDIA NIM are optional providers whose availability depends on deployment configuration and quota.
 
 ## Tech Stack
 
 | Layer | Technology |
-|---|---|
-| Backend | FastAPI, Python 3.11 |
-| Agent | LangChain, LangGraph (ReAct) |
-| LLM Providers | Google Vertex AI, Groq, NVIDIA NIM |
-| Vector DB | Qdrant Cloud |
-| Sparse Retrieval | BM25 (`rank_bm25`) |
-| Embeddings | `sentence-transformers/all-MiniLM-L6-v2` (384 dims, COSINE) |
-| Cloud | Google Cloud Run, Cloud Storage (GCS) |
-| Observability | LangSmith |
-| Frontend | Vanilla JS, HTML5, CSS3 |
-
-### Available Models (UI Dropdown)
-
-| Model | Provider | Notes |
-|---|---|---|
-| **Gemini 2.5 Flash-Lite** ⭐ default | Vertex AI | Fastest, cheapest |
-| Gemini 2.5 Flash | Vertex AI | Higher quality |
-| Gemini 3.1 Flash-Lite Preview | Vertex AI | Latest preview |
-| Llama 3.3 70B | Groq | Free tier, may be slow |
-| Llama 4 Scout 17B | Groq | Free tier, may be slow |
-| Qwen 3.6 27B | Groq | Free tier, may be slow |
-| Nemotron 49B | NVIDIA NIM | May be slow |
-| Llama 3.3 70B | NVIDIA NIM | May be slow |
-
----
+| --- | --- |
+| Chat interface | HTML, CSS, JavaScript |
+| API and agent | Python 3.11, FastAPI, LangChain, LangGraph |
+| Retrieval | BM25, Qdrant Cloud, all-MiniLM-L6-v2 embeddings |
+| Model serving | Gemini through Google Cloud Vertex AI |
+| Data and infrastructure | Cloud Scheduler, Cloud Run, Cloud Storage, Eventarc |
+| Deployment | GitHub Actions with Workload Identity Federation |
 
 ## Data Pipeline
 
-```
-  Collect       Upload        Ingest        Index         Serve
-    Input   ->   Cloud    ->   API      ->  Qdrant +  ->  RAG Agent
-Data Scraper    GCS Bucket   /api/ingest   BM25 pkl      responds
-(scheduled)     (CSV + pkl)  (sync call)
-```
+```mermaid
+flowchart TD
+    Scheduler["Cloud Scheduler"] --> Collection["Cloud Run collection job"]
+    Collection -->|Validate and merge fragrance records| Master["Current catalog in Cloud Storage"]
 
-The scraper calls `POST /api/ingest` (with `x-ingest-token` header) after each run. The backend then **synchronously** downloads the latest CSV, upserts all embeddings into Qdrant, rebuilds the BM25 index, and uploads it back to GCS — keeping the connection alive to prevent Cloud Run CPU throttling.
+    Master -->|Copy a specific catalog generation| Landing["Versioned Landing snapshot"]
+    Landing -->|Object finalized| Event["Eventarc"]
+    Event --> Worker["Bronze worker on Cloud Run"]
+    Worker -->|Check checksum and preserve source version| Bronze["Raw CSV and manifest"]
 
-To manually trigger ingestion:
-```bash
-curl -X POST "https://<your-cloud-run-url>/api/ingest" \
-  -H "x-ingest-token: your_secret_token" \
-  -d ""
-```
-
----
-
-## Project Structure
-
-```
-Perfume-RAG-Assistant/
-├── src/
-│   ├── main.py          # FastAPI app, routes, rate limiting, /api/ingest webhook
-│   ├── llm_agent.py     # LangGraph ReAct agent, multi-LLM routing, failover
-│   ├── retriever.py     # Hybrid retriever (BM25 + Qdrant), gender + accord filtering
-│   ├── ingest.py        # Data pipeline: GCS download → embed → upsert Qdrant → upload BM25
-│   ├── guardrails.py    # InputFirewall (prompt injection, toxic keywords, length check)
-│   └── config.py        # Model registry, DEFAULT_MODEL, constants
-├── frontend/
-│   ├── index.html
-│   ├── style.css
-│   ├── script.js        # Chat UI, model selector, session management
-│   └── i18n.js          # Thai / English translations
-├── data/
-│   └── sample_data/     # Synthetic sample CSV for local testing
-├── prompts/
-│   └── system_prompt.txt  # System prompt template (supports {language} variable)
-├── Dockerfile           # python:3.11-slim, pre-downloads embedding model at build time
-├── requirements.txt
-└── README.md
+    Master -->|Record pending generation| Refresh["RAG indexing request"]
+    Master -->|Read current catalog generation| Refresh
+    Refresh -->|Publish document snapshot| BM25["Cloud Storage to in-memory BM25"]
+    Refresh -->|Upsert by perfume ID| Qdrant["Qdrant vector index"]
+    Refresh -->|Acknowledge indexed catalog version| Delivery["Indexing status"]
 ```
 
----
+### Collect and publish the catalog
 
-## Quick Start
+Cloud Scheduler triggers a Cloud Run job that selects fragrances from a target list, retrieves their records from an external catalog, and checks that the extracted data is complete enough to publish. The job merges successful results into the current catalog, called the **Master**. It preserves previously successful records when a later attempt fails. A Cloud Storage generation check protects the catalog from concurrent writes. If the catalog has changed since the job read it, the job reloads it and retries the merge.
 
-### 1. Environment Setup
+### Archive the source data in Bronze
 
-```bash
-conda create -n perfume_rag python=3.11 -y
-conda activate perfume_rag
-pip install -r requirements.txt
-```
+The collection job copies a specific Master generation into **Landing** as a versioned snapshot. When that object is finalized, Eventarc delivers its name and generation to the Bronze worker. The worker reads that exact version and computes a SHA-256 checksum of the full CSV. It creates a Bronze batch with the raw CSV and a manifest that records the source object, generation, and checksum. If the same content has already been archived, it reuses the existing batch.
 
-### 2. Environment Variables
+### Refresh the search indexes
 
-Create a `.env` file in the project root:
+The RAG service reads the current **Master** directly. It keeps successful rows with a valid perfume ID, name, brand, and at least one scent field. From those rows it builds searchable fragrance documents, upserts embeddings into Qdrant by perfume ID, and publishes the document snapshot used to build the BM25 index. Serving instances check Cloud Storage every five minutes and reload BM25 when the snapshot changes.
 
-```env
-# LLM Providers
-GROQ_API_KEY="your_groq_key"
-NVIDIA_API_KEY="your_nvidia_key"
+The collection job records which Master generation is pending and marks it complete once the RAG service confirms that generation or a newer one. A storage lease serializes overlapping refreshes. If a refresh fails, a later scheduled run retries it, including runs that skip collection. The Bronze archive and search indexes are tracked independently.
 
-# Qdrant Cloud
-QDRANT_URL="https://your-cluster.cloud.qdrant.io"
-QDRANT_API_KEY="your_qdrant_api_key"
+## Evaluation
 
-# Google Cloud (Vertex AI + GCS)
-GOOGLE_APPLICATION_CREDENTIALS="path/to/gcp-service-account.json"
-GCP_BUCKET_NAME="your-gcs-bucket-name"
+In the December 7, 2026 offline retrieval benchmark, 16 questions had a known target perfume. The table shows how often each method found that target.
 
-# LangSmith (optional)
-LANGSMITH_TRACING=true
-LANGCHAIN_API_KEY="your_langsmith_key"
-LANGCHAIN_PROJECT="perfume-sommelier"
+| Retrieval method | Target in top five | Target ranked first |
+| --- | ---: | ---: |
+| BM25 | 16/16 | 12/16 |
+| Semantic search | 15/16 | 9/16 |
+| Hybrid search | 16/16 | 11/16 |
 
-# Webhook auth token (authenticates /api/ingest)
-INGEST_TOKEN="your_secret_token"
-```
+A separate five-question pilot used Gemini to answer Thai queries. Four answers stayed focused on the requested perfume. The Babycat answer included the expected notes and also mixed in details from Babycat Raw Bourbon.
 
-> [!NOTE]
-> Gemini models are served via **Google Vertex AI**, not the Gemini API directly. Auth is via the service account JSON, not an API key.
+## Repository Scope
 
-### 3. Run
-
-```bash
-uvicorn src.main:app --reload
-```
-
-Open **`http://127.0.0.1:8000`**
-
-> [!NOTE]
-> The full dataset is not included. A synthetic `sample_10_rows.csv` is provided in `data/sample_data/` for local testing. Change the filename in `src/ingest.py` to use your own dataset.
-
----
+The public repository contains an earlier implementation and a synthetic sample dataset. The current application and data pipeline are developed privately. The hosted demo is the entry point for trying the project.
 
 ## Future Improvements
 
-- Add user preference profiles
-- Support image-based perfume recommendations
-- Replace BM25 with SPLADE for better sparse retrieval
-- Automatic evaluation pipeline using RAGAS
-- Streaming responses
+- Improve ranking and answer grounding for similarly named fragrances and flankers.
+- Expand answer evaluation to cover missing catalog entries and measure latency and token usage.
