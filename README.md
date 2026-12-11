@@ -22,6 +22,8 @@ Perfume Sommelier helps you discover fragrances in Thai or English. Describe a s
 
 ## Architecture
 
+This section describes the current Perfume Sommelier design. See [Repository Scope](#repository-scope) for what this public repository contains.
+
 ### System overview
 
 ```mermaid
@@ -31,68 +33,123 @@ flowchart TD
 
     subgraph RAG["Cloud Run RAG service"]
         Chat["Thai / English web chat"] <-->|Chat requests and replies| API["FastAPI"]
-        API <--> Agent["LangGraph agent and retriever"]
+        API <--> Agent["LangGraph agent"]
+        Agent <--> Retriever["Hybrid retriever"]
         Indexing["Catalog indexing"]
     end
 
-    Agent <-->|Generate replies| Gemini["Gemini on Vertex AI"]
-    BM25["BM25 document snapshot in Cloud Storage"] -->|Load documents for in-memory keyword search| Agent
-    Agent <-->|Vector search| Qdrant["Qdrant Cloud"]
+    Agent <-->|Interpret requests and generate replies| Gemini["Gemini on Vertex AI"]
+    Agent -->|Price follow-up| Web["Web search"]
+    BM25["BM25 document snapshot in Cloud Storage"] -->|Load documents for in-memory search| Retriever
+    Retriever <-->|Vector search| Qdrant["Qdrant Cloud"]
 
     Scheduler["Cloud Scheduler"] --> Collector["Cloud Run collection job"]
-    Source["External fragrance catalog"] -->|Fragrance records| Collector
+    Source["External fragrance catalog"] --> Collector
     Collector -->|Publish validated records| Master["Master catalog in Cloud Storage"]
     Collector -->|Request index refresh| Indexing
     Master -->|Current catalog| Indexing
     Indexing -->|Publish search documents| BM25
-    Indexing -->|Update embeddings| Qdrant
+    Indexing -->|Upsert embeddings| Qdrant
 
     Master -->|Versioned copy| Snapshot["Landing snapshot in Cloud Storage"]
-    Snapshot --> Eventarc["Eventarc"]
+    Snapshot -->|Object finalized| Eventarc["Eventarc"]
     Eventarc --> Worker["Cloud Run Bronze worker"]
     Worker --> Archive["Bronze archive in Cloud Storage"]
 ```
 
-The Vercel landing page opens the chat served by the Cloud Run RAG service. That service also refreshes the two search indexes from the Master catalog. A separate Bronze worker preserves versioned source snapshots for traceability. The retriever loads the BM25 document snapshot from Cloud Storage and searches it in memory alongside Qdrant.
-
-The [Chat request flow](#chat-request-flow) follows one user message through the RAG service. The [Data Pipeline](#data-pipeline) follows one catalog update through indexing and archiving.
+The Vercel landing page opens the chat served by Cloud Run. The RAG service builds both search indexes from the Master catalog. The Bronze worker preserves versioned snapshots for traceability. See [Data Pipeline](#data-pipeline) for the catalog update, indexing, and archival sequence.
 
 ### Chat request flow
 
 ```mermaid
 sequenceDiagram
+    actor User
     participant UI as Thai / English chat
     participant API as FastAPI on Cloud Run
     participant Agent as LangGraph agent
-    participant Search as BM25 and Qdrant
+    participant Search as Hybrid retriever
     participant Model as Gemini on Vertex AI
+    participant Web as Web search
 
-    UI->>API: Message, language, model choice, and chat history
-    API->>API: Apply rate limit and validate input
-    alt Cached demo prompt
-        API-->>UI: Return predefined reply
-    else Fragrance search or recommendation
-        API->>Agent: Process request with recent context
-        Agent->>Model: Decide how to handle the request
-        Model-->>Agent: Request catalog lookup
-        Agent->>Search: Search terms, scent clues, and filters
-        Search-->>Agent: Up to five matching fragrance records
-        Agent->>Model: Generate an answer using the records
-        Model-->>Agent: Reply in the selected language
-        Agent-->>API: Return reply
-        API-->>UI: Display reply
+    User->>UI: Enter a message
+    UI->>API: POST /chat with message, language, model, and history
+    API->>API: Apply rate limits, validation, and input screening
+    alt Request rejected
+        API-->>UI: Return the rejection response
+    else Request accepted
+        API->>Agent: Pass the message and recent context
+        Agent->>Model: Interpret the request and choose a tool
+        alt Price follow-up
+            Agent->>Web: Look up current prices
+            Web-->>Agent: Return search results
+            Agent->>Model: Generate a reply using the search results
+            Model-->>Agent: Draft price reply
+            Agent-->>API: Return the price reply
+        else Fragrance lookup or recommendation
+            Agent->>Agent: Validate search terms and exclusions
+            alt Clarification needed
+                Agent-->>API: Return a clarification question
+            else Search can proceed
+                Agent->>Search: Search with the prepared query and constraints
+                Search-->>Agent: Return evidence from up to five candidates
+                Agent->>Model: Generate an answer from the evidence
+                Model-->>Agent: Draft answer in the selected language
+                Agent->>Agent: Check whether to withhold recommendations
+                Agent-->>API: Return the final answer
+            end
+        end
+        API-->>UI: Return the chat response
     end
+    UI-->>User: Display the response
 ```
 
-The browser stores chat history and sends it with each request. The agent uses the last five messages as context, which lets users refine a recommendation or ask about a perfume from the previous reply. For selected common prompts, the API can return a predefined demo response. Price follow-ups can use the agent's web search tool.
+The browser sends chat history with each request. The agent uses the five most recent messages as context. For price follow-ups, the agent can use DuckDuckGo to look up current prices. Gemini 2.5 Flash-Lite on Vertex AI is the configured default. Groq and NVIDIA NIM are optional providers.
 
-### Hybrid retrieval
+### RAG workflow
 
-1. **Build the search query.** The agent extracts the perfume name and brand for a named lookup, or translates scent preferences into search terms for a recommendation.
-2. **Retrieve and rank candidates.** BM25 matches words such as brand names and fragrance notes. Qdrant uses embeddings to search by meaning. The retriever combines the two rankings with weights of 0.6 for BM25 and 0.4 for vector search. If BM25 is unavailable, Qdrant serves the search on its own.
-3. **Apply filters and generate the reply.** Where requested, the retriever applies masculine or feminine style filters that include unisex results and excludes specified accords. It sends up to five records to the agent, which uses their fragrance details to answer the question or explain why a suggestion fits.
+For a request like “Find me a dessert-like scent with no floral notes and nothing cloying,” the agent searches for gourmand fragrances, treats floral notes as a hard exclusion, and uses “nothing cloying” as a preference when writing the reply.
 
-**Gemini 2.5 Flash-Lite on Vertex AI** is the configured default. Groq and NVIDIA NIM are optional providers whose availability depends on deployment configuration and quota.
+```mermaid
+flowchart TD
+    Input["ChatRequest and recent chat history"] --> Agent["LangGraph agent"]
+    Agent -->|Fragrance lookup or recommendation| Tool["search_perfume()"]
+    Tool --> Prepare["prepare_search()"]
+    Prepare --> Criteria{"Unresolved exclusions and no searchable criteria?"}
+    Criteria -->|Yes| Clarify["CLARIFICATION_REQUIRED"]
+    Clarify --> Question["Return a clarification question"]
+    Criteria -->|No| Hybrid["hybrid_search_perfume()"]
+    Hybrid --> Candidates["search_perfume_candidates()"]
+    Candidates --> BM25["In-memory BM25"]
+    Candidates --> Qdrant["Qdrant Cloud vector search"]
+    BM25 -->|Weight 0.6| Rank["EnsembleRetriever using weighted RRF"]
+    Qdrant -->|Weight 0.4| Rank
+    Qdrant -->|BM25 unavailable| Select["select_candidates()"]
+    Rank --> Select
+    Select --> Assess["evaluate_document()"]
+    Assess -->|blocked| Drop["Exclude candidate"]
+    Assess -->|eligible or unknown| Outcome["SearchOutcome"]
+    Drop --> Outcome
+    Outcome -->|More candidates needed| Widen["Widen Qdrant and BM25 candidate pools"]
+    Widen --> Candidates
+    Outcome -->|Up to five selected candidates| Format["format_perfume_results()"]
+    Format -->|Perfume IDs, evidence, and unavailable fields| Result["LangGraph ToolMessage"]
+    Format -->|No candidate passes hard exclusions| NoMatch["NO_VERIFIED_MATCH"]
+    NoMatch --> Result
+    Result --> Model["Gemini 2.5 Flash-Lite on Vertex AI"]
+    Model --> Check{"should_abstain()?"}
+    Check -->|Yes| Abstain["Withhold fragrance recommendations"]
+    Check -->|No| Reply["Return the grounded answer"]
+    Question --> Response["ChatResponse"]
+    Abstain --> Response
+    Reply --> Response
+```
+
+### Hybrid retrieval and answer grounding
+
+1. **Interpret the request.** The agent proposes search terms and checks the user's wording for hard exclusions such as “no floral notes” and soft preferences such as “nothing cloying.” It keeps phrases such as “not sure” from becoming scent filters. An ambiguous request can trigger a clarification question.
+2. **Rank the candidates.** Weighted reciprocal rank fusion combines BM25 keyword search at 0.6 with Qdrant semantic search at 0.4. Qdrant uses 384-dimensional all-MiniLM-L6-v2 embeddings. Retrieval applies the requested gender filter and can use Qdrant alone when BM25 is unavailable.
+3. **Apply exclusions.** Candidates are classified as eligible, blocked, or unknown based on the available scent data. If exclusions leave too few results, retrieval expands the candidate pool in up to three stages. Records with insufficient evidence are marked provisional.
+4. **Ground the reply.** The agent receives evidence for up to five candidates, including perfume IDs, catalog facts, and a record of unavailable fields. A final check can withhold recommendations when the search cannot verify a match or when the required search did not run.
 
 ## Tech Stack
 
@@ -139,6 +196,8 @@ The RAG service reads the current **Master** directly. It keeps successful rows 
 The collection job records which Master generation is pending and marks it complete once the RAG service confirms that generation or a newer one. A storage lease serializes overlapping refreshes. If a refresh fails, a later scheduled run retries it, including runs that skip collection. The Bronze archive and search indexes are tracked independently.
 
 ## Evaluation
+
+See the [evaluation report](docs/evaluation.md) for the 57-question preliminary answer assessment, retrieval and latency metrics, and earlier baselines.
 
 In the December 7, 2026 offline retrieval benchmark, 16 questions had a known target perfume. The table shows how often each method found that target.
 
