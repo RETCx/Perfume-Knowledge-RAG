@@ -22,7 +22,7 @@ Perfume Sommelier helps you discover fragrances in Thai or English. Describe a s
 
 ## Architecture
 
-This section describes the current Perfume Sommelier design. See [Repository Scope](#repository-scope) for what this public repository contains.
+Architecture and Data Pipeline describe the implementation in the private Perfume Sommelier repository. This public repository contains an earlier implementation. See [Repository Scope](#repository-scope) for details.
 
 ### System overview
 
@@ -116,7 +116,7 @@ flowchart TD
     Tool --> Prepare["prepare_search()"]
     Prepare --> Criteria{"Unresolved exclusions and no searchable criteria?"}
     Criteria -->|Yes| Clarify["CLARIFICATION_REQUIRED"]
-    Clarify --> Question["Return a clarification question"]
+    Clarify --> Result
     Criteria -->|No| Hybrid["hybrid_search_perfume()"]
     Hybrid --> Candidates["search_perfume_candidates()"]
     Candidates --> BM25["In-memory BM25"]
@@ -131,14 +131,21 @@ flowchart TD
     Drop --> Outcome
     Outcome -->|More candidates needed| Widen["Widen Qdrant and BM25 candidate pools"]
     Widen --> Candidates
-    Outcome -->|Up to five selected candidates| Format["format_perfume_results()"]
-    Format -->|Perfume IDs, evidence, and unavailable fields| Result["LangGraph ToolMessage"]
-    Format -->|No candidate passes hard exclusions| NoMatch["NO_VERIFIED_MATCH"]
-    NoMatch --> Result
+    Outcome --> Format["format_perfume_results()"]
+    Format -->|Up to five candidates| Evidence["Perfume IDs, evidence, and unavailable fields"]
+    Format -->|No selected candidates with hard exclusions| NoMatch["NO_VERIFIED_MATCH"]
+    Format -->|No selected candidates without hard exclusions| NoResult["No result found"]
+    Evidence --> Result["LangGraph ToolMessage"]
+    NoMatch --> Unresolved{"Any unresolved exclusions?"}
+    NoResult --> Unresolved
+    Unresolved -->|Yes| Clarify
+    Unresolved -->|No| Result
     Result --> Model["Gemini 2.5 Flash-Lite on Vertex AI"]
-    Model --> Check{"should_abstain()?"}
+    Model --> Failure["search_failure_reply()"]
+    Failure -->|CLARIFICATION_REQUIRED| Question["Return the clarification question"]
+    Failure -->|Other search outcomes| Check{"should_abstain()?"}
     Check -->|Yes| Abstain["Withhold fragrance recommendations"]
-    Check -->|No| Reply["Return the grounded answer"]
+    Check -->|No| Reply["Return the model reply"]
     Question --> Response["ChatResponse"]
     Abstain --> Response
     Reply --> Response
@@ -216,4 +223,5 @@ The public repository contains an earlier implementation and a synthetic sample 
 ## Future Improvements
 
 - Improve ranking and answer grounding for similarly named fragrances and flankers.
-- Expand answer evaluation to cover missing catalog entries and measure latency and token usage.
+- Expand evaluation coverage for missing catalog entries.
+- Run all 57 evaluation questions on a single Cloud Run revision and record token usage alongside latency.
